@@ -69,7 +69,7 @@ function Meeting() {
     const recordingUploadPromiseRef = useRef(null);
     const localUserNameRef = useRef(user?.name || localStorage.getItem("apexroom-user-name") || "Participant");
     const isChatOpenRef = useRef(false);
-    const chatEndRef = useRef(null);
+    const chatListRef = useRef(null);
     const recognitionRef = useRef(null);
     const isMutedRef = useRef(false);
     const isUnmountedRef = useRef(false);
@@ -124,7 +124,9 @@ function Meeting() {
         isChatOpenRef.current = isChatOpen;
         if (isChatOpen) {
             setUnreadCount(0);
-            chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+            if (chatListRef.current) {
+                chatListRef.current.scrollTop = chatListRef.current.scrollHeight;
+            }
         }
     }, [isChatOpen, chatMessages.length]);
 
@@ -1471,7 +1473,7 @@ function Meeting() {
                             </button>
                         </div>
 
-                        <div className="chat-messages-list">
+                        <div className="chat-messages-list" ref={chatListRef}>
                             {chatMessages.length === 0 ? (
                                 <div className="chat-empty-state">
                                     <p>No messages yet.</p>
@@ -1498,7 +1500,6 @@ function Meeting() {
                                     </div>
                                 ))
                             )}
-                            <div ref={chatEndRef} />
                         </div>
 
                         <form className="chat-input-form" onSubmit={handleSendChat}>
