@@ -44,6 +44,41 @@ const meetingSchema = new mongoose.Schema({
         default: null
     },
 
+    recordingUrl: {
+        type: String,
+        default: null
+    },
+
+    chatLogs: [{
+        senderName: { type: String, default: "Participant" },
+        message: { type: String, required: true },
+        timestamp: { type: Date, default: Date.now }
+    }],
+
+    transcript: [{
+        speaker: { type: String, default: "Participant" },
+        text: { type: String, required: true },
+        timestamp: { type: Date, default: Date.now }
+    }],
+
+    summaryStatus: {
+        type: String,
+        enum: ["none", "generating", "completed", "failed"],
+        default: "none"
+    },
+
+    summary: {
+        overview: { type: String, default: "" },
+        keyPoints: [{ type: String }],
+        decisions: [{ type: String }],
+        actionItems: [{
+            task: { type: String },
+            owner: { type: String, default: "Unassigned" }
+        }],
+        generatedAt: { type: Date, default: null },
+        generator: { type: String, default: "" }
+    },
+
     createdAt: {
         type: Date,
         default: Date.now

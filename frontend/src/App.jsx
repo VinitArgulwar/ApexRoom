@@ -6,6 +6,7 @@ import Join from "./pages/join";
 import History from "./pages/history";
 import NewMeeting from "./pages/new";
 import Meeting from "./pages/meeting";
+import Summary from "./pages/summary";
 import Login from "./pages/login";
 import Register from "./pages/register";
 
@@ -73,6 +74,14 @@ function App() {
             element={
               <ProtectedRoute>
                 <Meeting />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/summary/:meetingId"
+            element={
+              <ProtectedRoute>
+                <Summary />
               </ProtectedRoute>
             }
           />

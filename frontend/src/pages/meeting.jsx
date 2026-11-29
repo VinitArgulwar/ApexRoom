@@ -1,19 +1,75 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import socket from "../socket";
-import { apiRequest, getUserId } from "../api";
+import socket, { sendChatMessage } from "../socket";
+import { apiRequest, getAuthToken, getUserId } from "../api";
+import { API_BASE_URL } from "../../config";
 import { useAuth } from "../context/AuthContext";
 import "./meeting.css";
+
+function RemoteVideoTile({ participant }) {
+    const videoRef = useRef(null);
+
+    useEffect(() => {
+        if (videoRef.current && participant.stream) {
+            videoRef.current.srcObject = participant.stream;
+        }
+    }, [participant.stream]);
+
+    const showPlaceholder = !participant.stream || participant.isCameraOff;
+
+    return (
+        <div className="video-card remote-card">
+            {showPlaceholder && (
+                <div className="video-placeholder">
+                    <div className="placeholder-avatar">👤</div>
+                    <p className="placeholder-title">{participant.userName || "Participant"}</p>
+                    <p className="placeholder-subtitle">
+                        {participant.isCameraOff ? "Camera is off" : "Connecting video..."}
+                    </p>
+                </div>
+            )}
+            <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                className={`meeting-video ${showPlaceholder ? "video-hidden" : ""}`}
+            />
+            <div className="video-overlay-bottom">
+                <div className="participant-chip">
+                    <span className="user-icon">👤</span>
+                    <span className="user-name">{participant.userName || "Participant"}</span>
+                </div>
+                <div className="video-status-pills">
+                    {participant.isMuted && (
+                        <span className="status-badge muted">Muted</span>
+                    )}
+                    <span className={`status-badge ${participant.isCameraOff ? "camera-off" : "live"}`}>
+                        {participant.isCameraOff ? "Camera Off" : "● Active"}
+                    </span>
+                </div>
+            </div>
+        </div>
+    );
+}
 
 function Meeting() {
     const { user } = useAuth();
     const localVideoRef = useRef(null);
-    const remoteVideoRef = useRef(null);
 
-    const peerRef = useRef(null);
+    const peersRef = useRef({});
     const localStreamRef = useRef(null);
-    const candidateQueueRef = useRef([]);
+    const candidateQueuesRef = useRef({});
     const screenStreamRef = useRef(null);
+    const mediaRecorderRef = useRef(null);
+    const recordedChunksRef = useRef([]);
+    const recordingStreamRef = useRef(null);
+    const recordingTimerRef = useRef(null);
+    const recordingUploadPromiseRef = useRef(null);
+    const localUserNameRef = useRef(user?.name || localStorage.getItem("apexroom-user-name") || "Participant");
+    const isChatOpenRef = useRef(false);
+    const chatEndRef = useRef(null);
+    const recognitionRef = useRef(null);
+    const isMutedRef = useRef(false);
 
     const [isMuted, setIsMuted] = useState(false);
     const [isCameraOff, setIsCameraOff] = useState(false);
@@ -21,10 +77,12 @@ function Meeting() {
     const [isRemoteCameraOff, setIsRemoteCameraOff] = useState(false);
     const [hasRemoteParticipant, setHasRemoteParticipant] = useState(false);
     const [isScreenSharing, setIsScreenSharing] = useState(false);
+    const [isRecording, setIsRecording] = useState(false);
+    const [recordingSeconds, setRecordingSeconds] = useState(0);
+    const [recordingStatusText, setRecordingStatusText] = useState("");
     const [meetingStatus, setMeetingStatus] = useState("scheduled");
     const [isHost, setIsHost] = useState(false);
 
-    const isMutedRef = useRef(isMuted);
     const isCameraOffRef = useRef(isCameraOff);
 
     useEffect(() => {
@@ -39,12 +97,220 @@ function Meeting() {
     const [joinStage, setJoinStage] = useState("loading");
     const [meetingTitle, setMeetingTitle] = useState("Quick Meeting");
     const [userName, setUserName] = useState(() => user?.name || localStorage.getItem("apexroom-user-name") || "");
-    const [remoteUserName, setRemoteUserName] = useState("Remote Participant");
+    const [participants, setParticipants] = useState([]);
     const [pendingRequests, setPendingRequests] = useState([]);
     const [errorMessage, setErrorMessage] = useState("");
 
+    // Group Chat States
+    const [isChatOpen, setIsChatOpen] = useState(false);
+    const [chatMessages, setChatMessages] = useState([]);
+    const [chatInput, setChatInput] = useState("");
+    const [unreadCount, setUnreadCount] = useState(0);
+
     const { meetingId } = useParams();
     const navigate = useNavigate();
+
+    useEffect(() => {
+        if (userName.trim()) {
+            localUserNameRef.current = userName.trim();
+        }
+    }, [userName]);
+
+    useEffect(() => {
+        isChatOpenRef.current = isChatOpen;
+        if (isChatOpen) {
+            setUnreadCount(0);
+            chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        }
+    }, [isChatOpen, chatMessages.length]);
+
+    // Live browser SpeechRecognition for meeting transcript (Option B)
+    useEffect(() => {
+        isMutedRef.current = isMuted;
+
+        const SpeechRecognition =
+            window.SpeechRecognition || window.webkitSpeechRecognition;
+
+        if (!SpeechRecognition || joinStage !== "joined" || isMuted) {
+            if (recognitionRef.current) {
+                try {
+                    recognitionRef.current.onend = null;
+                    recognitionRef.current.stop();
+                } catch {
+                    // ignore
+                }
+                recognitionRef.current = null;
+            }
+            return;
+        }
+
+        let isCancelled = false;
+        const recognition = new SpeechRecognition();
+        recognition.continuous = true;
+        recognition.interimResults = false;
+        recognition.lang = "en-US";
+
+        recognition.onresult = (event) => {
+            for (let i = event.resultIndex; i < event.results.length; i += 1) {
+                const result = event.results[i];
+                if (result.isFinal) {
+                    const text = result[0]?.transcript?.trim();
+                    if (text) {
+                        socket.emit("transcript-chunk", {
+                            meetingId,
+                            speaker: localUserNameRef.current || "Participant",
+                            text
+                        });
+                    }
+                }
+            }
+        };
+
+        recognition.onerror = (event) => {
+            if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+                isCancelled = true;
+            }
+        };
+
+        recognition.onend = () => {
+            if (!isCancelled && !isMutedRef.current) {
+                try {
+                    recognition.start();
+                } catch {
+                    // ignore restart errors
+                }
+            }
+        };
+
+        try {
+            recognition.start();
+            recognitionRef.current = recognition;
+        } catch {
+            // ignore if browser blocks start
+        }
+
+        return () => {
+            isCancelled = true;
+            try {
+                recognition.onend = null;
+                recognition.stop();
+            } catch {
+                // ignore
+            }
+            recognitionRef.current = null;
+        };
+    }, [joinStage, isMuted, meetingId]);
+
+    const replaceTrackForAllPeers = async (kind, newTrack) => {
+        const peers = Object.values(peersRef.current);
+        await Promise.all(
+            peers.map(async (peer) => {
+                const sender = peer.getSenders().find((s) => s.track?.kind === kind);
+                if (sender) {
+                    await sender.replaceTrack(newTrack);
+                } else if (localStreamRef.current) {
+                    peer.addTrack(newTrack, localStreamRef.current);
+                }
+            })
+        );
+    };
+
+    const upsertParticipant = (socketId, updates) => {
+        setParticipants((prev) => {
+            const exists = prev.some((p) => p.socketId === socketId);
+            if (!exists) {
+                return [
+                    ...prev,
+                    {
+                        socketId,
+                        userName: "Participant",
+                        stream: null,
+                        isMuted: false,
+                        isCameraOff: false,
+                        ...updates
+                    }
+                ];
+            }
+            return prev.map((p) =>
+                p.socketId === socketId ? { ...p, ...updates } : p
+            );
+        });
+    };
+
+    const removeParticipant = (socketId) => {
+        if (peersRef.current[socketId]) {
+            peersRef.current[socketId].close();
+            delete peersRef.current[socketId];
+        }
+        delete candidateQueuesRef.current[socketId];
+        setParticipants((prev) => prev.filter((p) => p.socketId !== socketId));
+    };
+
+    const closeAllPeers = () => {
+        Object.values(peersRef.current).forEach((peer) => peer.close());
+        peersRef.current = {};
+        candidateQueuesRef.current = {};
+        setParticipants([]);
+    };
+
+    const createPeerConnection = (remoteSocketId, remoteName) => {
+        if (peersRef.current[remoteSocketId]) {
+            if (remoteName) {
+                upsertParticipant(remoteSocketId, { userName: remoteName });
+            }
+            return peersRef.current[remoteSocketId];
+        }
+
+        const peer = new RTCPeerConnection({
+            iceServers: [
+                {
+                    urls: "stun:stun.l.google.com:19302"
+                }
+            ]
+        });
+
+        peersRef.current[remoteSocketId] = peer;
+        upsertParticipant(remoteSocketId, {
+            userName: remoteName || "Participant"
+        });
+
+        peer.onicecandidate = (event) => {
+            if (event.candidate) {
+                socket.emit("ice-candidate", {
+                    to: remoteSocketId,
+                    meetingId,
+                    candidate: event.candidate
+                });
+            }
+        };
+
+        peer.ontrack = (event) => {
+            if (event.streams && event.streams[0]) {
+                upsertParticipant(remoteSocketId, {
+                    stream: event.streams[0]
+                });
+            }
+        };
+
+        const stream = localStreamRef.current;
+        const screenTrack = screenStreamRef.current?.getVideoTracks()[0];
+
+        if (stream) {
+            stream.getAudioTracks().forEach((track) => {
+                peer.addTrack(track, stream);
+            });
+
+            if (screenTrack) {
+                peer.addTrack(screenTrack, screenStreamRef.current);
+            } else {
+                stream.getVideoTracks().forEach((track) => {
+                    peer.addTrack(track, stream);
+                });
+            }
+        }
+
+        return peer;
+    };
 
     const stopScreenShare = async () => {
         if (screenStreamRef.current) {
@@ -56,13 +322,8 @@ function Meeting() {
             const oldStream = localStreamRef.current;
             const videoTrack = oldStream ? oldStream.getVideoTracks()[0] : null;
 
-            const sender = peerRef.current
-                ?.getSenders()
-                .find((s) => s.track?.kind === "video");
-
-            if (sender) {
-                await sender.replaceTrack(videoTrack || null);
-            }
+            const cameraTrack = cameraStream.getVideoTracks()[0];
+            await replaceTrackForAllPeers("video", cameraTrack);
 
             if (localVideoRef.current && oldStream) {
                 localVideoRef.current.srcObject = oldStream;
@@ -88,13 +349,7 @@ function Meeting() {
             screenStreamRef.current = screenStream;
             const screenTrack = screenStream.getVideoTracks()[0];
 
-            const sender = peerRef.current
-                ?.getSenders()
-                .find((s) => s.track?.kind === "video");
-
-            if (sender) {
-                await sender.replaceTrack(screenTrack);
-            }
+            await replaceTrackForAllPeers("video", screenTrack);
 
             if (localVideoRef.current) {
                 localVideoRef.current.srcObject = screenStream;
@@ -112,7 +367,190 @@ function Meeting() {
         }
     };
 
+    const formatRecordingTime = (totalSeconds) => {
+        const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
+        const secs = String(totalSeconds % 60).padStart(2, "0");
+        return `${mins}:${secs}`;
+    };
+
+    const stopRecording = () => {
+        if (recordingTimerRef.current) {
+            clearInterval(recordingTimerRef.current);
+            recordingTimerRef.current = null;
+        }
+
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+            mediaRecorderRef.current.stop();
+        } else {
+            if (recordingStreamRef.current) {
+                recordingStreamRef.current.getTracks().forEach((track) => track.stop());
+                recordingStreamRef.current = null;
+            }
+            setIsRecording(false);
+            setRecordingSeconds(0);
+        }
+    };
+
+    const toggleRecording = async () => {
+        if (!isHost) return;
+
+        if (isRecording) {
+            stopRecording();
+            return;
+        }
+
+        try {
+            const displayStream = await navigator.mediaDevices.getDisplayMedia({
+                video: true,
+                audio: true
+            });
+
+            recordingStreamRef.current = displayStream;
+
+            const tracks = [...displayStream.getVideoTracks()];
+            const displayAudioTracks = displayStream.getAudioTracks();
+            const micAudioTracks = localStreamRef.current
+                ?.getAudioTracks()
+                .filter((track) => track.readyState === "live") || [];
+
+            let audioContext = null;
+            if (displayAudioTracks.length > 0 && micAudioTracks.length > 0) {
+                audioContext = new AudioContext();
+                const destination = audioContext.createMediaStreamDestination();
+                const displaySource = audioContext.createMediaStreamSource(
+                    new MediaStream([displayAudioTracks[0]])
+                );
+                const micSource = audioContext.createMediaStreamSource(
+                    new MediaStream([micAudioTracks[0]])
+                );
+                displaySource.connect(destination);
+                micSource.connect(destination);
+                tracks.push(...destination.stream.getAudioTracks());
+            } else if (displayAudioTracks.length > 0) {
+                tracks.push(displayAudioTracks[0]);
+            } else if (micAudioTracks.length > 0) {
+                tracks.push(micAudioTracks[0]);
+            }
+
+            const combinedStream = new MediaStream(tracks);
+            const mimeType = [
+                "video/webm;codecs=vp9,opus",
+                "video/webm;codecs=vp8,opus",
+                "video/webm"
+            ].find((type) => MediaRecorder.isTypeSupported(type));
+
+            const recorder = mimeType
+                ? new MediaRecorder(combinedStream, { mimeType })
+                : new MediaRecorder(combinedStream);
+
+            recordedChunksRef.current = [];
+            mediaRecorderRef.current = recorder;
+
+            recorder.ondataavailable = (event) => {
+                if (event.data && event.data.size > 0) {
+                    recordedChunksRef.current.push(event.data);
+                }
+            };
+
+            recorder.onstop = () => {
+                if (recordingTimerRef.current) {
+                    clearInterval(recordingTimerRef.current);
+                    recordingTimerRef.current = null;
+                }
+
+                if (audioContext) {
+                    audioContext.close().catch(() => {});
+                }
+
+                if (recordingStreamRef.current) {
+                    recordingStreamRef.current.getTracks().forEach((track) => track.stop());
+                    recordingStreamRef.current = null;
+                }
+
+                const chunks = [...recordedChunksRef.current];
+                recordedChunksRef.current = [];
+                mediaRecorderRef.current = null;
+                setIsRecording(false);
+                setRecordingSeconds(0);
+
+                if (chunks.length > 0) {
+                    const blob = new Blob(chunks, {
+                        type: mimeType || "video/webm"
+                    });
+
+                    const uploadPromise = (async () => {
+                        setRecordingStatusText("Saving recording to server...");
+                        try {
+                            const token = getAuthToken();
+                            const response = await fetch(
+                                `${API_BASE_URL}/api/meetings/${meetingId}/recordings`,
+                                {
+                                    method: "POST",
+                                    headers: {
+                                        "Content-Type": "video/webm",
+                                        "x-host-id": getUserId(),
+                                        ...(token ? { Authorization: `Bearer ${token}` } : {})
+                                    },
+                                    body: blob
+                                }
+                            );
+
+                            if (!response.ok) {
+                                throw new Error("Upload failed");
+                            }
+
+                            setRecordingStatusText("Saved to server");
+                            setTimeout(() => setRecordingStatusText(""), 4000);
+                        } catch (uploadError) {
+                            console.error("Failed to save recording to server:", uploadError);
+                            setRecordingStatusText("Failed to save recording");
+                            setTimeout(() => setRecordingStatusText(""), 5000);
+                        } finally {
+                            recordingUploadPromiseRef.current = null;
+                        }
+                    })();
+
+                    recordingUploadPromiseRef.current = uploadPromise;
+                }
+            };
+
+            const videoTrack = displayStream.getVideoTracks()[0];
+            if (videoTrack) {
+                videoTrack.onended = () => {
+                    stopRecording();
+                };
+            }
+
+            recorder.start(1000);
+            setIsRecording(true);
+            setRecordingSeconds(0);
+            recordingTimerRef.current = setInterval(() => {
+                setRecordingSeconds((prev) => prev + 1);
+            }, 1000);
+        } catch (error) {
+            console.error("Error starting screen recording:", error);
+            if (recordingStreamRef.current) {
+                recordingStreamRef.current.getTracks().forEach((track) => track.stop());
+                recordingStreamRef.current = null;
+            }
+            setIsRecording(false);
+            setRecordingSeconds(0);
+        }
+    };
+
     const leaveMeeting = async () => {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+            const recorder = mediaRecorderRef.current;
+            await new Promise((resolve) => {
+                recorder.addEventListener("stop", resolve, { once: true });
+                stopRecording();
+            });
+        }
+
+        if (recordingUploadPromiseRef.current) {
+            await recordingUploadPromiseRef.current;
+        }
+
         if (isHost) {
             try {
                 const data = await apiRequest(`/api/meetings/${meetingId}/end`, {
@@ -137,14 +575,21 @@ function Meeting() {
             localStreamRef.current = null;
         }
 
-        if (peerRef.current) {
-            peerRef.current.close();
-            peerRef.current = null;
+        closeAllPeers();
+
+        if (recognitionRef.current) {
+            try {
+                recognitionRef.current.onend = null;
+                recognitionRef.current.stop();
+            } catch {
+                // ignore
+            }
+            recognitionRef.current = null;
         }
 
         socket.emit("leave-room", meetingId);
         socket.disconnect();
-        navigate("/dashboard");
+        navigate(isHost ? `/summary/${meetingId}` : "/dashboard");
     };
 
     const toggleMute = async () => {
@@ -173,14 +618,7 @@ function Meeting() {
             });
 
             const newAudioTrack = newStream.getAudioTracks()[0];
-
-            const sender = peerRef.current
-                ?.getSenders()
-                .find((s) => s.track?.kind === "audio");
-
-            if (sender) {
-                await sender.replaceTrack(newAudioTrack);
-            }
+            await replaceTrackForAllPeers("audio", newAudioTrack);
 
             const oldStream = localStreamRef.current;
             const videoTracks = oldStream ? oldStream.getVideoTracks() : [];
@@ -192,7 +630,7 @@ function Meeting() {
 
             localStreamRef.current = updatedStream;
 
-            if (localVideoRef.current) {
+            if (localVideoRef.current && !isScreenSharing) {
                 localVideoRef.current.srcObject = updatedStream;
             }
 
@@ -233,13 +671,8 @@ function Meeting() {
             });
 
             const newVideoTrack = newStream.getVideoTracks()[0];
-
-            const sender = peerRef.current
-                ?.getSenders()
-                .find((s) => s.track?.kind === "video");
-
-            if (sender) {
-                await sender.replaceTrack(newVideoTrack);
+            if (!isScreenSharing) {
+                await replaceTrackForAllPeers("video", newVideoTrack);
             }
 
             const oldStream = localStreamRef.current;
@@ -252,7 +685,7 @@ function Meeting() {
 
             localStreamRef.current = updatedStream;
 
-            if (localVideoRef.current) {
+            if (localVideoRef.current && !isScreenSharing) {
                 localVideoRef.current.srcObject = updatedStream;
             }
 
@@ -271,6 +704,8 @@ function Meeting() {
     // Helper to start WebRTC session and media stream
     const startWebRTCSession = async (currentUserName) => {
         try {
+            localUserNameRef.current = currentUserName || "Participant";
+
             const stream = await navigator.mediaDevices.getUserMedia({
                 video: true,
                 audio: true
@@ -282,50 +717,40 @@ function Meeting() {
                 localVideoRef.current.srcObject = stream;
             }
 
-            const peer = new RTCPeerConnection({
-                iceServers: [
-                    {
-                        urls: "stun:stun.l.google.com:19302"
-                    }
-                ]
-            });
-
-            peerRef.current = peer;
-
-            peer.onicecandidate = (event) => {
-                if (event.candidate) {
-                    socket.emit("ice-candidate", {
-                        meetingId,
-                        candidate: event.candidate
-                    });
-                }
-            };
-
-            peer.ontrack = (event) => {
-                if (remoteVideoRef.current && event.streams && event.streams[0]) {
-                    remoteVideoRef.current.srcObject = event.streams[0];
-                    setHasRemoteParticipant(true);
-
-                    const videoTrack = event.streams[0].getVideoTracks()[0];
-                    if (videoTrack) {
-                        videoTrack.onmute = () => setIsRemoteCameraOff(true);
-                        videoTrack.onunmute = () => setIsRemoteCameraOff(false);
-                    }
-                }
-            };
-
-            stream.getTracks().forEach((track) => {
-                peer.addTrack(track, stream);
-            });
-
             if (!socket.connected) socket.connect();
-            socket.emit("join-room", { meetingId, userName: currentUserName });
-            socket.emit("camera-status", { meetingId, isCameraOff: isCameraOffRef.current });
-            socket.emit("mic-status", { meetingId, isMuted: isMutedRef.current });
+            socket.emit("join-room", {
+                meetingId,
+                userName: localUserNameRef.current
+            });
 
         } catch (error) {
             console.error("Error starting media/WebRTC:", error);
         }
+    };
+
+    const handleSendChat = (e) => {
+        e.preventDefault();
+        const trimmed = chatInput.trim();
+        if (!trimmed) return;
+
+        const senderName = localUserNameRef.current || (isHost ? "Host" : "You");
+        sendChatMessage({
+            meetingId,
+            userName: senderName,
+            message: trimmed
+        });
+
+        setChatMessages((prev) => [
+            ...prev,
+            {
+                id: `local-${Date.now()}-${Math.random()}`,
+                userName: senderName,
+                message: trimmed,
+                timestamp: Date.now(),
+                isLocal: true
+            }
+        ]);
+        setChatInput("");
     };
 
     // Initial check: determine if user is host or participant
@@ -387,86 +812,87 @@ function Meeting() {
         };
     }, [meetingId]);
 
-    // Socket event listeners for signaling and join requests
+    // Socket event listeners for signaling, chat, and join requests
     useEffect(() => {
-        const handleUserJoined = async (data) => {
-            console.log("User joined the room:", data);
-            setHasRemoteParticipant(true);
-            if (data?.userName) {
-                setRemoteUserName(data.userName);
+        const drainCandidateQueue = async (socketId, peer) => {
+            const queue = candidateQueuesRef.current[socketId];
+            if (!queue?.length) return;
+
+            while (queue.length > 0) {
+                const queuedCandidate = queue.shift();
+                await peer.addIceCandidate(new RTCIceCandidate(queuedCandidate));
             }
+        };
 
-            // Sync current camera and mic state with newly joined participant
-            socket.emit("camera-status", {
-                meetingId,
-                isCameraOff: isCameraOffRef.current
-            });
-            socket.emit("mic-status", {
-                meetingId,
-                isMuted: isMutedRef.current
-            });
+        const handleUserJoined = async ({ userName: joinedName, socketId }) => {
+            if (!socketId || socketId === socket.id) return;
 
-            const peer = peerRef.current;
-            if (!peer) return;
+            const peer = createPeerConnection(socketId, joinedName);
 
             try {
                 const offer = await peer.createOffer();
                 await peer.setLocalDescription(offer);
 
                 socket.emit("offer", {
+                    to: socketId,
                     meetingId,
-                    offer
+                    offer,
+                    userName: localUserNameRef.current
                 });
             } catch (err) {
                 console.error("Error creating offer:", err);
             }
         };
 
-        const handleOffer = async (offer) => {
-            const peer = peerRef.current;
-            if (!peer) return;
+        const handleOffer = async ({ from, offer, userName: senderName }) => {
+            if (!from || from === socket.id || !offer) return;
+
+            const peer = createPeerConnection(from, senderName);
 
             try {
                 await peer.setRemoteDescription(new RTCSessionDescription(offer));
-
-                while (candidateQueueRef.current.length > 0) {
-                    const queuedCandidate = candidateQueueRef.current.shift();
-                    await peer.addIceCandidate(new RTCIceCandidate(queuedCandidate));
-                }
+                await drainCandidateQueue(from, peer);
 
                 const answer = await peer.createAnswer();
                 await peer.setLocalDescription(answer);
 
                 socket.emit("answer", {
+                    to: from,
                     meetingId,
-                    answer
+                    answer,
+                    userName: localUserNameRef.current
                 });
             } catch (err) {
                 console.error("Error handling offer:", err);
             }
         };
 
-        const handleAnswer = async (answer) => {
-            const peer = peerRef.current;
+        const handleAnswer = async ({ from, answer, userName: senderName }) => {
+            if (!from || !answer) return;
+            const peer = peersRef.current[from];
             if (!peer) return;
+
+            if (senderName) {
+                upsertParticipant(from, { userName: senderName });
+            }
 
             try {
                 await peer.setRemoteDescription(new RTCSessionDescription(answer));
-
-                while (candidateQueueRef.current.length > 0) {
-                    const queuedCandidate = candidateQueueRef.current.shift();
-                    await peer.addIceCandidate(new RTCIceCandidate(queuedCandidate));
-                }
+                await drainCandidateQueue(from, peer);
             } catch (err) {
                 console.error("Error handling answer:", err);
             }
         };
 
-        const handleIceCandidate = async (candidate) => {
-            const peer = peerRef.current;
+        const handleIceCandidate = async ({ from, candidate }) => {
+            if (!from || !candidate) return;
+            const peer = peersRef.current[from];
 
             if (!peer || !peer.remoteDescription) {
-                candidateQueueRef.current.push(candidate);
+                if (!candidateQueuesRef.current[from]) {
+                    candidateQueuesRef.current[from] = [];
+                }
+                candidateQueuesRef.current[from].push(candidate);
                 return;
             }
 
@@ -477,28 +903,43 @@ function Meeting() {
             }
         };
 
-        const handleUserLeft = () => {
-            console.log("Remote user left");
-            if (remoteVideoRef.current) {
-                remoteVideoRef.current.srcObject = null;
+        const handleUserLeft = (payload) => {
+            const leftSocketId = typeof payload === "string" ? payload : payload?.socketId;
+            if (leftSocketId) {
+                removeParticipant(leftSocketId);
             }
-            setHasRemoteParticipant(false);
-            setIsRemoteCameraOff(false);
-            setIsRemoteMuted(false);
-            setRemoteUserName("Remote Participant");
         };
 
-        const handleCameraStatus = ({ isCameraOff: remoteOff }) => {
-            setIsRemoteCameraOff(Boolean(remoteOff));
+        const handleCameraStatus = ({ socketId, isCameraOff: remoteCameraOff }) => {
+            if (!socketId) return;
+            upsertParticipant(socketId, { isCameraOff: Boolean(remoteCameraOff) });
         };
 
-        const handleMicStatus = ({ isMuted: remoteMuted }) => {
-            setIsRemoteMuted(Boolean(remoteMuted));
+        const handleMicStatus = ({ socketId, isMuted: remoteMuted }) => {
+            if (!socketId) return;
+            upsertParticipant(socketId, { isMuted: Boolean(remoteMuted) });
+        };
+
+        const handleChatMessage = (msg) => {
+            if (!msg?.message) return;
+            setChatMessages((prev) => [
+                ...prev,
+                {
+                    id: msg.id || `${msg.senderSocketId}-${msg.timestamp}`,
+                    userName: msg.userName || "Participant",
+                    message: msg.message,
+                    timestamp: msg.timestamp || Date.now(),
+                    isLocal: false
+                }
+            ]);
+
+            if (!isChatOpenRef.current) {
+                setUnreadCount((count) => count + 1);
+            }
         };
 
         // Host receives a knock/request from a participant
         const handleJoinRequest = (requestData) => {
-            console.log("Incoming join request:", requestData);
             setPendingRequests((prev) => {
                 const exists = prev.some((r) => r.participantSocketId === requestData.participantSocketId);
                 if (exists) return prev;
@@ -523,7 +964,7 @@ function Meeting() {
                 if (joinedMeeting?.status) setMeetingStatus(joinedMeeting.status);
 
                 setJoinStage("joined");
-                await startWebRTCSession(userName.trim() || "Participant");
+                await startWebRTCSession(localUserNameRef.current || "Participant");
             } catch (error) {
                 console.error("Error joining meeting after admit:", error);
                 setErrorMessage("Failed to enter room. Please try again.");
@@ -544,6 +985,7 @@ function Meeting() {
         socket.on("user-left", handleUserLeft);
         socket.on("camera-status", handleCameraStatus);
         socket.on("mic-status", handleMicStatus);
+        socket.on("chat-message", handleChatMessage);
 
         socket.on("join-request", handleJoinRequest);
         socket.on("join-request-cancelled", handleJoinRequestCancelled);
@@ -558,6 +1000,7 @@ function Meeting() {
             socket.off("user-left", handleUserLeft);
             socket.off("camera-status", handleCameraStatus);
             socket.off("mic-status", handleMicStatus);
+            socket.off("chat-message", handleChatMessage);
 
             socket.off("join-request", handleJoinRequest);
             socket.off("join-request-cancelled", handleJoinRequestCancelled);
@@ -574,12 +1017,10 @@ function Meeting() {
                 screenStreamRef.current = null;
             }
 
-            if (peerRef.current) {
-                peerRef.current.close();
-                peerRef.current = null;
-            }
+            stopRecording();
+            closeAllPeers();
         };
-    }, [meetingId, userName]);
+    }, [meetingId]);
 
     // Participant submits name to request entry
     const handleAskToJoin = (e) => {
@@ -848,6 +1289,16 @@ function Meeting() {
                     <span className="room-label">{meetingTitle}</span>
                     <span className="room-code">#{meetingId}</span>
                     <span className="room-status-tag">{isHost ? "Host" : meetingStatus}</span>
+                    <span className="room-participants-tag">{participants.length + 1} in room</span>
+                    {isRecording && (
+                        <span className="room-recording-tag">
+                            <span className="recording-dot"></span>
+                            REC {formatRecordingTime(recordingSeconds)}
+                        </span>
+                    )}
+                    {!isRecording && recordingStatusText && (
+                        <span className="room-status-tag">{recordingStatusText}</span>
+                    )}
                 </div>
 
                 <div className="meeting-header-actions">
@@ -859,8 +1310,11 @@ function Meeting() {
             </header>
 
             {/* Video Stage */}
-            <main className="meeting-stage">
-                <div className="video-grid">
+            <main className={`meeting-stage ${isChatOpen ? "with-chat" : ""}`}>
+                <div
+                    className="video-grid"
+                    data-count={participants.length === 0 ? 2 : participants.length + 1}
+                >
                     {/* Local Participant */}
                     <div className={`video-card local-card ${isScreenSharing ? "screen-sharing-card" : ""}`}>
                         {isCameraOff && !isScreenSharing && (
@@ -911,56 +1365,94 @@ function Meeting() {
                         </div>
                     </div>
 
-                    {/* Remote Participant */}
-                    <div className="video-card remote-card">
-                        {hasRemoteParticipant && isRemoteCameraOff ? (
-                            <div className="video-placeholder camera-off-placeholder">
-                                <div className="placeholder-avatar">👤</div>
-                                <p className="placeholder-title">{remoteUserName || "Participant"}</p>
-                                <p className="placeholder-subtitle">Camera is turned off</p>
-                            </div>
-                        ) : !hasRemoteParticipant ? (
+                    {/* Remote Participants or Waiting Placeholder */}
+                    {participants.length === 0 ? (
+                        <div className="video-card remote-card">
                             <div className="video-placeholder">
                                 <div className="placeholder-avatar">👥</div>
-                                <p className="placeholder-title">Waiting for participant</p>
+                                <p className="placeholder-title">Waiting for participants</p>
                                 <p className="placeholder-subtitle">
                                     Share room code <strong>{meetingId}</strong> to connect
                                 </p>
                             </div>
-                        ) : null}
-                        <video
-                            ref={remoteVideoRef}
-                            autoPlay
-                            playsInline
-                            className={`meeting-video ${(!hasRemoteParticipant || isRemoteCameraOff) ? "video-hidden" : ""}`}
-                        />
-                        <div className="video-overlay-bottom">
-                            <div className="participant-chip">
-                                <span className="user-icon">👥</span>
-                                <span className="user-name">{remoteUserName}</span>
-                            </div>
-                            {hasRemoteParticipant && (
-                                <div className="video-status-pills">
-                                    {isRemoteMuted && (
-                                        <span className="status-badge muted">
-                                            <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
-                                                <line x1="1" y1="1" x2="23" y2="23" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
-                                                <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                                                <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                                                <line x1="12" y1="19" x2="12" y2="23" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                                                <line x1="8" y1="23" x2="16" y2="23" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                                            </svg>
-                                            Muted
-                                        </span>
-                                    )}
-                                    <span className={`status-badge ${isRemoteCameraOff ? "camera-off" : "live"}`}>
-                                        {isRemoteCameraOff ? "Camera Off" : "● Active"}
-                                    </span>
-                                </div>
-                            )}
                         </div>
-                    </div>
+                    ) : (
+                        participants.map((participant) => (
+                            <RemoteVideoTile
+                                key={participant.socketId}
+                                participant={participant}
+                            />
+                        ))
+                    )}
                 </div>
+
+                {/* Group Chat Panel */}
+                {isChatOpen && (
+                    <aside className="chat-panel" aria-label="Meeting chat">
+                        <div className="chat-panel-header">
+                            <div className="chat-panel-title">
+                                <span>💬</span>
+                                <h3>Room Chat</h3>
+                            </div>
+                            <button
+                                type="button"
+                                className="chat-close-btn"
+                                onClick={() => setIsChatOpen(false)}
+                                aria-label="Close chat"
+                            >
+                                ✕
+                            </button>
+                        </div>
+
+                        <div className="chat-messages-list">
+                            {chatMessages.length === 0 ? (
+                                <div className="chat-empty-state">
+                                    <p>No messages yet.</p>
+                                    <span>Send a message to everyone in the room.</span>
+                                </div>
+                            ) : (
+                                chatMessages.map((msg) => (
+                                    <div
+                                        key={msg.id}
+                                        className={`chat-bubble ${msg.isLocal ? "is-local" : "is-remote"}`}
+                                    >
+                                        <div className="chat-bubble-meta">
+                                            <span className="chat-sender">
+                                                {msg.isLocal ? "You" : msg.userName}
+                                            </span>
+                                            <span className="chat-time">
+                                                {new Date(msg.timestamp).toLocaleTimeString([], {
+                                                    hour: "2-digit",
+                                                    minute: "2-digit"
+                                                })}
+                                            </span>
+                                        </div>
+                                        <p className="chat-text">{msg.message}</p>
+                                    </div>
+                                ))
+                            )}
+                            <div ref={chatEndRef} />
+                        </div>
+
+                        <form className="chat-input-form" onSubmit={handleSendChat}>
+                            <input
+                                type="text"
+                                className="chat-input"
+                                placeholder="Type a message..."
+                                value={chatInput}
+                                onChange={(e) => setChatInput(e.target.value)}
+                                autoComplete="off"
+                            />
+                            <button
+                                type="submit"
+                                className="chat-send-btn"
+                                disabled={!chatInput.trim()}
+                            >
+                                Send
+                            </button>
+                        </form>
+                    </aside>
+                )}
             </main>
 
             {/* Bottom Controls Bar */}
@@ -1056,6 +1548,50 @@ function Meeting() {
                             {isScreenSharing ? "Stop Share" : "Share Screen"}
                         </span>
                         {isScreenSharing && <span className="active-dot screen-dot"></span>}
+                    </button>
+
+                    {/* Screen Recording Toggle Button (Host Only) */}
+                    {isHost && (
+                        <button
+                            className={`control-btn toggle-btn ${isRecording ? "is-recording" : "is-active"}`}
+                            onClick={toggleRecording}
+                            title={isRecording ? "Stop recording and download" : "Record screen"}
+                            aria-label={isRecording ? "Stop recording and download" : "Record screen"}
+                        >
+                            <span className="control-btn-icon">
+                                {isRecording ? (
+                                    <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                                        <rect x="6" y="6" width="12" height="12" rx="2" />
+                                    </svg>
+                                ) : (
+                                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2">
+                                        <circle cx="12" cy="12" r="8" />
+                                        <circle cx="12" cy="12" r="3.5" fill="#ef4444" stroke="none" />
+                                    </svg>
+                                )}
+                            </span>
+                            <span className="control-btn-label">
+                                {isRecording ? `Stop (${formatRecordingTime(recordingSeconds)})` : "Record"}
+                            </span>
+                        </button>
+                    )}
+
+                    {/* Chat Toggle Button */}
+                    <button
+                        className={`control-btn toggle-btn ${isChatOpen ? "is-screen-sharing is-active-glow" : "is-active"}`}
+                        onClick={() => setIsChatOpen((prev) => !prev)}
+                        title={isChatOpen ? "Close chat" : "Open chat"}
+                        aria-label={isChatOpen ? "Close chat" : "Open chat"}
+                    >
+                        <span className="control-btn-icon">
+                            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                            </svg>
+                        </span>
+                        <span className="control-btn-label">Chat</span>
+                        {!isChatOpen && unreadCount > 0 && (
+                            <span className="chat-unread-badge">{unreadCount}</span>
+                        )}
                     </button>
 
                     <div className="controls-separator"></div>

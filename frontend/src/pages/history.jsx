@@ -266,19 +266,30 @@ const History = () => {
 
                   <div>
                     <Link
-                      to={`/meet/${meeting.code}`}
+                      to={
+                        meeting.rawStatus === "completed"
+                          ? `/summary/${meeting.code}`
+                          : `/meet/${meeting.code}`
+                      }
                       className="more-button"
                       style={{
                         textDecoration: "none",
                         fontSize: "12.5px",
                         fontWeight: "600",
-                        color: "#4f6ef7",
+                        color: meeting.rawStatus === "completed" ? "#10b981" : "#4f6ef7",
                         padding: "6px 12px",
                         borderRadius: "8px",
-                        background: "rgba(79, 110, 247, 0.08)"
+                        background:
+                          meeting.rawStatus === "completed"
+                            ? "rgba(16, 185, 129, 0.1)"
+                            : "rgba(79, 110, 247, 0.08)"
                       }}
                     >
-                      {meeting.rawStatus === "live" ? "Join Now" : "Reopen"}
+                      {meeting.rawStatus === "live"
+                        ? "Join Now"
+                        : meeting.rawStatus === "completed"
+                        ? "View Summary"
+                        : "Reopen"}
                     </Link>
                   </div>
                 </div>

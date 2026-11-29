@@ -1,5 +1,13 @@
 import Meeting from "../model/Meeting.js";
-import crypto from "crypto";  
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { generateMeetingSummary } from "../services/summaryService.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const RECORDINGS_DIR = path.resolve(__dirname, "../../recordings");
 
 export async function createMeeting(req, res) {
     try {
@@ -146,6 +154,26 @@ export async function listMeetings(req, res) {
     }
 }
 
+async function generateAndSaveSummary(meetingId) {
+    try {
+        const meeting = await Meeting.findOne({ meetingId });
+        if (!meeting) return null;
+
+        const summary = await generateMeetingSummary(meeting);
+        meeting.summary = summary;
+        meeting.summaryStatus = "completed";
+        await meeting.save();
+        return meeting;
+    } catch (error) {
+        console.error("Background summary generation error:", error);
+        await Meeting.updateOne(
+            { meetingId },
+            { summaryStatus: "failed" }
+        ).catch(() => {});
+        return null;
+    }
+}
+
 export async function endMeeting(req, res) {
     try {
         const meeting = await Meeting.findOne({ meetingId: req.params.meetingId });
@@ -155,10 +183,159 @@ export async function endMeeting(req, res) {
         if (meeting.status !== "completed") {
             meeting.status = "completed";
             meeting.endedAt = new Date();
+            meeting.summaryStatus = "generating";
             await meeting.save();
+
+            generateAndSaveSummary(meeting.meetingId);
         }
         res.json({ message: "Meeting completed", meeting });
     } catch (error) {
         res.status(500).json({ message: "Failed to end meeting" });
+    }
+}
+
+export async function uploadRecording(req, res) {
+    try {
+        const { meetingId } = req.params;
+        const hostId = req.headers["x-host-id"];
+
+        const meeting = await Meeting.findOne({ meetingId });
+        if (!meeting) {
+            return res.status(404).json({ message: "Meeting not found" });
+        }
+
+        if (!hostId || meeting.hostId !== hostId) {
+            return res.status(403).json({ message: "Only the host can save recordings" });
+        }
+
+        fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
+
+        const safeMeetingId = String(meetingId).replace(/[^a-zA-Z0-9_-]/g, "");
+        const fileName = `apexroom-${safeMeetingId}-${Date.now()}.webm`;
+        const filePath = path.join(RECORDINGS_DIR, fileName);
+
+        const writeStream = fs.createWriteStream(filePath);
+
+        req.pipe(writeStream);
+
+        writeStream.on("finish", async () => {
+            const recordingUrl = `/recordings/${fileName}`;
+            await Meeting.updateOne(
+                { meetingId },
+                { recordingUrl }
+            ).catch((err) => console.error("Failed to save recordingUrl:", err));
+
+            res.status(201).json({
+                message: "Recording saved to server",
+                fileName,
+                url: recordingUrl
+            });
+        });
+
+        writeStream.on("error", (err) => {
+            console.error("Recording write error:", err);
+            if (!res.headersSent) {
+                res.status(500).json({ message: "Failed to save recording" });
+            }
+        });
+
+        req.on("error", (err) => {
+            console.error("Recording upload stream error:", err);
+            writeStream.destroy();
+            if (!res.headersSent) {
+                res.status(500).json({ message: "Upload stream interrupted" });
+            }
+        });
+    } catch (error) {
+        console.error("Upload recording error:", error);
+        if (!res.headersSent) {
+            res.status(500).json({ message: "Failed to save recording" });
+        }
+    }
+}
+
+export async function listRecordings(req, res) {
+    try {
+        const { meetingId } = req.params;
+        const safeMeetingId = String(meetingId).replace(/[^a-zA-Z0-9_-]/g, "");
+
+        if (!fs.existsSync(RECORDINGS_DIR)) {
+            return res.json({ recordings: [] });
+        }
+
+        const files = fs.readdirSync(RECORDINGS_DIR)
+            .filter((file) => file.startsWith(`apexroom-${safeMeetingId}-`) && file.endsWith(".webm"))
+            .sort()
+            .reverse()
+            .map((file) => ({
+                fileName: file,
+                url: `/recordings/${file}`
+            }));
+
+        res.json({ recordings: files });
+    } catch (error) {
+        console.error("List recordings error:", error);
+        res.status(500).json({ message: "Failed to list recordings" });
+    }
+}
+
+export async function getMeetingSummary(req, res) {
+    try {
+        const meeting = await Meeting.findOne({ meetingId: req.params.meetingId });
+        if (!meeting) {
+            return res.status(404).json({ message: "Meeting not found" });
+        }
+
+        if (meeting.status === "completed" && meeting.summaryStatus === "none") {
+            meeting.summaryStatus = "generating";
+            await meeting.save();
+            generateAndSaveSummary(meeting.meetingId);
+        }
+
+        res.json({
+            meetingId: meeting.meetingId,
+            title: meeting.title,
+            hostName: meeting.hostName,
+            status: meeting.status,
+            startedAt: meeting.startedAt,
+            endedAt: meeting.endedAt,
+            createdAt: meeting.createdAt,
+            participantsCount: meeting.participants?.length || 1,
+            recordingUrl: meeting.recordingUrl,
+            summaryStatus: meeting.summaryStatus,
+            summary: meeting.summary,
+            chatLogs: meeting.chatLogs || [],
+            transcript: meeting.transcript || []
+        });
+    } catch (error) {
+        console.error("Get meeting summary error:", error);
+        res.status(500).json({ message: "Failed to retrieve meeting summary" });
+    }
+}
+
+export async function regenerateMeetingSummary(req, res) {
+    try {
+        const { meetingId } = req.params;
+        const meeting = await Meeting.findOne({ meetingId });
+        if (!meeting) {
+            return res.status(404).json({ message: "Meeting not found" });
+        }
+
+        meeting.summaryStatus = "generating";
+        await meeting.save();
+
+        const updated = await generateAndSaveSummary(meetingId);
+        if (!updated) {
+            return res.status(500).json({ message: "Failed to regenerate summary" });
+        }
+
+        res.json({
+            message: "Summary regenerated",
+            summaryStatus: updated.summaryStatus,
+            summary: updated.summary
+        });
+    } catch (error) {
+        console.error("Regenerate summary error:", error);
+        res.status(500).json({ message: "Failed to regenerate summary" });
     }
 }
