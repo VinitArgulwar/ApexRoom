@@ -10,8 +10,10 @@ function RemoteVideoTile({ participant }) {
     const videoRef = useRef(null);
 
     useEffect(() => {
-        if (videoRef.current && participant.stream) {
-            videoRef.current.srcObject = participant.stream;
+        const videoEl = videoRef.current;
+        if (videoEl && participant.stream) {
+            videoEl.srcObject = participant.stream;
+            videoEl.play().catch(() => {});
         }
     }, [participant.stream]);
 
@@ -70,6 +72,8 @@ function Meeting() {
     const chatEndRef = useRef(null);
     const recognitionRef = useRef(null);
     const isMutedRef = useRef(false);
+    const isUnmountedRef = useRef(false);
+    const hasJoinedRoomRef = useRef(false);
 
     const [isMuted, setIsMuted] = useState(false);
     const [isCameraOff, setIsCameraOff] = useState(false);
@@ -285,11 +289,10 @@ function Meeting() {
         };
 
         peer.ontrack = (event) => {
-            if (event.streams && event.streams[0]) {
-                upsertParticipant(remoteSocketId, {
-                    stream: event.streams[0]
-                });
-            }
+            const incomingStream = event.streams?.[0] || new MediaStream([event.track]);
+            upsertParticipant(remoteSocketId, {
+                stream: incomingStream
+            });
         };
 
         const stream = localStreamRef.current;
@@ -302,11 +305,16 @@ function Meeting() {
 
             if (screenTrack) {
                 peer.addTrack(screenTrack, screenStreamRef.current);
-            } else {
+            } else if (stream.getVideoTracks().length > 0) {
                 stream.getVideoTracks().forEach((track) => {
                     peer.addTrack(track, stream);
                 });
+            } else {
+                peer.addTransceiver("video", { direction: "recvonly" });
             }
+        } else {
+            peer.addTransceiver("audio", { direction: "recvonly" });
+            peer.addTransceiver("video", { direction: "recvonly" });
         }
 
         return peer;
@@ -703,29 +711,49 @@ function Meeting() {
 
     // Helper to start WebRTC session and media stream
     const startWebRTCSession = async (currentUserName) => {
-        try {
-            localUserNameRef.current = currentUserName || "Participant";
+        localUserNameRef.current = currentUserName || "Participant";
 
-            const stream = await navigator.mediaDevices.getUserMedia({
+        let stream = null;
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({
                 video: true,
                 audio: true
             });
+        } catch (err) {
+            console.warn("Camera+mic unavailable, trying audio-only:", err.message);
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: false,
+                    audio: true
+                });
+                setIsCameraOff(true);
+            } catch (audioErr) {
+                console.warn("Audio unavailable, joining as receive-only:", audioErr.message);
+                setIsCameraOff(true);
+                setIsMuted(true);
+            }
+        }
 
+        if (isUnmountedRef.current) {
+            if (stream) {
+                stream.getTracks().forEach((track) => track.stop());
+            }
+            return;
+        }
+
+        if (stream) {
             localStreamRef.current = stream;
-
             if (localVideoRef.current) {
                 localVideoRef.current.srcObject = stream;
             }
-
-            if (!socket.connected) socket.connect();
-            socket.emit("join-room", {
-                meetingId,
-                userName: localUserNameRef.current
-            });
-
-        } catch (error) {
-            console.error("Error starting media/WebRTC:", error);
         }
+
+        hasJoinedRoomRef.current = true;
+        if (!socket.connected) socket.connect();
+        socket.emit("join-room", {
+            meetingId,
+            userName: localUserNameRef.current
+        });
     };
 
     const handleSendChat = (e) => {
@@ -814,6 +842,8 @@ function Meeting() {
 
     // Socket event listeners for signaling, chat, and join requests
     useEffect(() => {
+        isUnmountedRef.current = false;
+
         const drainCandidateQueue = async (socketId, peer) => {
             const queue = candidateQueuesRef.current[socketId];
             if (!queue?.length) return;
@@ -826,6 +856,15 @@ function Meeting() {
 
         const handleUserJoined = async ({ userName: joinedName, socketId }) => {
             if (!socketId || socketId === socket.id) return;
+
+            socket.emit("camera-status", {
+                meetingId,
+                isCameraOff: isCameraOffRef.current
+            });
+            socket.emit("mic-status", {
+                meetingId,
+                isMuted: isMutedRef.current
+            });
 
             const peer = createPeerConnection(socketId, joinedName);
 
@@ -850,7 +889,17 @@ function Meeting() {
             const peer = createPeerConnection(from, senderName);
 
             try {
-                await peer.setRemoteDescription(new RTCSessionDescription(offer));
+                if (peer.signalingState !== "stable") {
+                    const isPolite = socket.id < from;
+                    if (!isPolite) return;
+                    await Promise.all([
+                        peer.setLocalDescription({ type: "rollback" }),
+                        peer.setRemoteDescription(new RTCSessionDescription(offer))
+                    ]);
+                } else {
+                    await peer.setRemoteDescription(new RTCSessionDescription(offer));
+                }
+
                 await drainCandidateQueue(from, peer);
 
                 const answer = await peer.createAnswer();
@@ -978,6 +1027,16 @@ function Meeting() {
             socket.disconnect();
         };
 
+        const handleSocketReconnect = () => {
+            if (hasJoinedRoomRef.current) {
+                socket.emit("join-room", {
+                    meetingId,
+                    userName: localUserNameRef.current
+                });
+            }
+        };
+
+        socket.on("connect", handleSocketReconnect);
         socket.on("user-joined", handleUserJoined);
         socket.on("offer", handleOffer);
         socket.on("answer", handleAnswer);
@@ -993,6 +1052,9 @@ function Meeting() {
         socket.on("join-rejected", handleJoinRejected);
 
         return () => {
+            isUnmountedRef.current = true;
+
+            socket.off("connect", handleSocketReconnect);
             socket.off("user-joined", handleUserJoined);
             socket.off("offer", handleOffer);
             socket.off("answer", handleAnswer);
@@ -1019,6 +1081,11 @@ function Meeting() {
 
             stopRecording();
             closeAllPeers();
+
+            if (hasJoinedRoomRef.current) {
+                socket.emit("leave-room", meetingId);
+                hasJoinedRoomRef.current = false;
+            }
         };
     }, [meetingId]);
 
