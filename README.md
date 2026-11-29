@@ -1,76 +1,98 @@
 # ApexRoom
 
-ApexRoom is a **one-to-one video conferencing web application** that allows two users to communicate through real-time audio and video.
+ApexRoom is a **multi-participant video conferencing web application** built with React, Node.js, Express, Socket.IO, WebRTC, and MongoDB. It supports group video/audio calls, host admission controls, real-time room chat, host-only server-saved screen recordings, live speech transcription, and post-meeting AI summaries powered by Google Gemini.
 
-## What the App Does
+## Features
 
-* Creates and joins one-to-one video meetings.
-* Enables real-time video and audio communication.
-* Allows users to turn their **camera on/off**.
-* Allows users to **mute/unmute their microphone**.
-* Supports **screen sharing** during a meeting.
-* Detects when a participant leaves the meeting.
-* Handles real-time communication and WebRTC signaling between participants.
+* **Multi-Participant Video & Audio Calls (3+ Users):** Full-mesh WebRTC peer connections with targeted Socket.IO signaling (`offer`, `answer`, `ice-candidate`) and a responsive video grid.
+* **Waiting Room & Host Admission:** Guests enter their name and request entry; the host can admit or deny participants in real time.
+* **Media Controls & Screen Sharing:** Mute/unmute microphone, toggle camera on/off, and share your screen across all connected peers using WebRTC `replaceTrack()`.
+* **Live Group Chat:** Real-time collapsible room chat with unread message badges and automatic persistence to MongoDB.
+* **Host-Only Screen Recording:** Only the meeting host can record the screen and audio (`MediaRecorder` + `AudioContext`). Recordings are automatically uploaded and saved to the backend server (`backend/recordings/`) when stopped or when the meeting ends.
+* **Live Speech Capture & AI Meeting Summaries:**
+  * Captures finalized spoken lines via the browser's `SpeechRecognition` API while unmuted, tagged with each speaker's name.
+  * Merges spoken transcripts and chat logs in chronological order and generates a structured summary (**Overview**, **Key Points**, **Decisions**, and **Action Items**) using **Gemini (`gemini-2.5-flash`)** when `GEMINI_API_KEY` is configured (with a built-in extractive fallback if no key is set).
+  * View summaries, playback recordings, inspect transcripts/chat logs, copy Markdown, or regenerate summaries on `/summary/:meetingId` and from **History**.
 
 ## Architecture
 
 ```text
-                    ApexRoom
-                       │
-          ┌────────────┴────────────┐
-          │                         │
-      Frontend                   Backend
-     React + Vite           Node.js + Express
-          │                         │
-          │                    REST APIs
-          │                         │
-          │                      MongoDB
-          │
-          │
-     Socket.IO Signaling
-          │
-          ▼
-    WebRTC Peer Connection
-          │
-          ▼
-   ┌───────────────┐
-   │ Audio + Video │
-   │ Screen Share  │
-   └───────────────┘
-          │
-          ▼
-     Other User
+                       ApexRoom
+                          │
+             ┌────────────┴────────────┐
+             │                         │
+         Frontend                   Backend
+       React + Vite            Node.js + Express
+             │                         │
+             │                    REST APIs + /recordings
+             │                         │
+             │                 MongoDB + Gemini API
+             │
+     Socket.IO Signaling & Chat
+             │
+             ▼
+   WebRTC Mesh (3+ Participants)
+             │
+             ▼
+   ┌────────────────────────┐
+   │ Audio + Video + Screen │
+   └────────────────────────┘
 ```
 
-### Communication Flow
+### Communication & Summary Flow
 
-1. The React frontend gets access to the user's camera and microphone.
-2. Socket.IO connects the users and exchanges WebRTC signaling data.
-3. WebRTC establishes the peer-to-peer connection between the two users.
-4. Audio and video are transmitted directly through WebRTC.
-5. Socket.IO handles signaling such as:
-
-   * Offer
-   * Answer
-   * ICE candidates
-   * User joining
-   * User leaving
-6. Screen sharing is implemented by replacing the existing video track using WebRTC `replaceTrack()`.
+1. Users authenticate, create/schedule or join a meeting, and pass host admission if joining as a participant.
+2. Each client acquires local media (with graceful audio-only / receive-only fallbacks) and joins the Socket.IO room (`join-room`).
+3. Socket.IO routes targeted `offer`, `answer`, and `ice-candidate` messages by `socketId` to establish a peer-to-peer WebRTC mesh between all participants.
+4. `chat-message` and `transcript-chunk` events are persisted to MongoDB (`chatLogs` and `transcript`) as the meeting progresses.
+5. When the host ends the meeting, the backend sorts the combined speech and chat timeline chronologically and calls Gemini to generate and save the meeting summary.
 
 ## Technologies Used
 
-* **React.js** — Frontend
-* **Node.js** — Backend
-* **Express.js** — Backend API
-* **Socket.IO** — Real-time signaling
-* **WebRTC** — Peer-to-peer audio/video communication
-* **MongoDB** — Database
-* **Mongoose** — MongoDB object modeling
+* **React.js + Vite + React Router** — Frontend & SPA routing
+* **Node.js + Express.js** — Backend REST API & static recording serving
+* **Socket.IO** — Targeted WebRTC signaling, admission requests, chat, and transcript events
+* **WebRTC** — Peer-to-peer audio, video, and screen sharing
+* **MongoDB + Mongoose** — User, meeting, chat log, transcript, and summary persistence
+* **Google Gemini API (`gemini-2.5-flash`)** — Post-meeting AI summarization
 
-## Key Implementation
+## Environment Variables
 
-The application uses **Socket.IO for signaling** to exchange WebRTC offers, answers, and ICE candidates between users.
+### Backend (`backend/.env`)
 
-**WebRTC** is responsible for the actual peer-to-peer transmission of audio and video.
+```env
+PORT=3000
+MONGO_URI=your_mongodb_connection_string
+CLIENT_URL=http://localhost:5173
+JWT_SECRET=your_jwt_secret
+GEMINI_API_KEY=your_google_gemini_api_key
+```
 
-The application uses WebRTC `replaceTrack()` to switch between the camera and screen-sharing streams without creating a new peer connection.
+> **Note:** Keep `GEMINI_API_KEY` strictly on the backend (`backend/.env`), never in the frontend.
+
+### Frontend (`frontend/.env`)
+
+```env
+VITE_API_URL=http://localhost:3000
+```
+
+## Running Locally
+
+1. **Start the backend:**
+   ```bash
+   cd backend
+   npm install
+   npm run dev
+   ```
+
+2. **Start the frontend:**
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+
+## Deployment (Render)
+
+* `frontend/public/_redirects` includes `/* /index.html 200` for SPA routing.
+* On Render Static Sites, also ensure **Redirects/Rewrites** has a `Rewrite` rule from `/*` to `/index.html` so reloading nested routes (`/dashboard`, `/history`, `/meet/:meetingId`, `/summary/:meetingId`) works cleanly.
